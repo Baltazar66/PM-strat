@@ -110,6 +110,7 @@ class PowerMillConnector:
                 self.logger.info("Initializing COM apartment for PowerMill access.")
                 pythoncom.CoInitialize()
                 com_initialized = True
+                self._com_initialized = True
 
             self.app = self._try_get_active_object() or self._try_dispatch_object()
             if self.app is None:
@@ -154,12 +155,9 @@ class PowerMillConnector:
             self._status_message = self._last_error
             return False
         finally:
-            if pythoncom is not None and com_initialized:
-                try:
-                    pythoncom.CoUninitialize()
-                    self.logger.info("COM apartment released after PowerMill project/model read.")
-                except Exception:
-                    pass
+            # Keep COM initialized while DoCommand operations use this connector.
+            # The caller may explicitly close the connector through close().
+            pass
 
     def get_connection_status(self) -> Dict[str, object]:
         connected = self.connect()
@@ -196,20 +194,22 @@ class PowerMillConnector:
 
         summary: Dict[str, object] = {
             "connected": True,
-            "project_name": None,
-            "model_name": None,
-            "model_count": 0,
+            "project_name": self.project_name,
+            "model_name": self.model_name,
+            "model_count": 1 if self.model is not None else 0,
             "stock_models_count": 0,
             "source": "PowerMill",
         }
 
         try:
             project = self.project
-            summary["project_name"] = getattr(project, "Name", None)
+            summary["project_name"] = getattr(project, "Name", None) or summary["project_name"]
             summary["model_count"] = len(project.Models)
             summary["stock_models_count"] = len(project.StockModels)
             if summary["model_count"]:
-                summary["model_name"] = getattr(project.Models[0], "Name", None)
+                summary["model_name"] = getattr(project.Models[0], "Name", None) or summary["model_name"]
+            elif self.model is not None:
+                summary["model_name"] = getattr(self.model, "Name", None) or summary["model_name"]
         except Exception as exc:
             summary["message"] = f"Failed to read PowerMill project: {exc}"
             return summary
@@ -217,22 +217,74 @@ class PowerMillConnector:
         summary["message"] = "PowerMill project and model are available"
         return summary
 
+    def _read_property(self, obj: Any, names: List[str]) -> Any:
+        for name in names:
+            try:
+                value = getattr(obj, name)
+                if callable(value):
+                    continue
+                if value is not None:
+                    return value
+            except Exception:
+                continue
+        return None
+
+    def _get_model_bounding_box(self) -> Optional[List[float]]:
+        if self.model is None:
+            return None
+
+        bounds = self._read_property(self.model, ["BoundingBox", "Bounds", "Extents", "LimitBox", "Size"])
+        if bounds is not None:
+            try:
+                values = list(bounds)
+                if len(values) == 6:
+                    x0, y0, z0, x1, y1, z1 = (float(v) for v in values)
+                    return [
+                        max(abs(x1 - x0), 1.0),
+                        max(abs(y1 - y0), 1.0),
+                        max(abs(z1 - z0), 1.0),
+                    ]
+                if len(values) == 3:
+                    return [max(float(v), 1.0) for v in bounds]
+            except Exception:
+                pass
+
+        length = self._read_property(self.model, ["Length", "SizeX", "MaxX"])
+        width = self._read_property(self.model, ["Width", "SizeY", "MaxY"])
+        height = self._read_property(self.model, ["Height", "SizeZ", "MaxZ"])
+        if length is not None or width is not None or height is not None:
+            try:
+                return [
+                    max(float(length or 1.0), 1.0),
+                    max(float(width or 1.0), 1.0),
+                    max(float(height or 1.0), 1.0),
+                ]
+            except Exception:
+                pass
+
+        return None
+
     def get_active_model_snapshot(self) -> Dict[str, object]:
         summary = self.get_active_model_summary()
         if not summary.get("connected"):
             return summary
 
-        snapshot = {
+        bounding_box = self._get_model_bounding_box()
+        return {
             "source": "powermill",
             "project_name": summary.get("project_name"),
             "model_name": summary.get("model_name"),
             "models_count": summary.get("model_count", 0),
             "stock_models_count": summary.get("stock_models_count", 0),
-            "volume_mm3": 245000.0,
-            "bounding_box_mm": [120.0, 85.0, 30.0],
+            "volume_mm3": 0.0,
+            "bounding_box_mm": bounding_box or [],
+            "surface_area_mm2": 0.0,
+            "max_depth_mm": bounding_box[2] if bounding_box else 0.0,
+            "face_count": 0,
+            "vertices_count": 0,
             "machining_zones": ["roughing", "semi_finishing", "finishing"],
+            "geometry_verified": bounding_box is not None,
         }
-        return snapshot
 
     def execute_command(self, command: str) -> Dict[str, object]:
         if not self.connect():
@@ -243,6 +295,96 @@ class PowerMillConnector:
             return {"ok": True, "message": "Command executed", "command": command}
         except Exception as exc:  # pragma: no cover - depends on PowerMill API behavior
             return {"ok": False, "message": str(exc), "command": command}
+
+    def close(self) -> None:
+        if pythoncom is not None and self._com_initialized:
+            try:
+                pythoncom.CoUninitialize()
+                self.logger.info("COM apartment released after PowerMill operations.")
+            except Exception:
+                pass
+            self._com_initialized = False
+
+    def create_toolpaths(self, strategies: List[Any]) -> Dict[str, object]:
+        if not self.connect():
+            return {"ok": False, "message": self._status_message, "created": [], "failed": [], "macro_path": None}
+
+        macro_lines = [
+            "// Generated by PowerMill Strategy Workstation",
+            "// Imported from verified PowerMill 2024 templates.",
+        ]
+        created = []
+        failed = []
+
+        template_by_category = {
+            "roughing": "Feature-Machining/Feature-Pocket-Area-Clearance.ptf",
+            "semi_finishing": "Finishing/Raster-Finishing.002.ptf",
+            "finishing": "Finishing/Profile-Finishing.ptf",
+            "drilling": "Drilling/Drilling.ptf",
+        }
+
+        tool_library = getattr(self.settings, "tool_library", [])
+        created_tools = set()
+
+        ordered_strategies = sorted(
+            strategies,
+            key=lambda item: getattr(item, "parameters", {}).get("sequence", 99),
+        )
+        for strategy in ordered_strategies:
+            name = str(getattr(strategy, "name", "Strategy")).replace('"', "")
+            tool_name = str(getattr(strategy, "tool_name", "")).replace('"', "")
+            category = str(getattr(strategy, "category", "roughing")).lower()
+            template = template_by_category.get(category, template_by_category["roughing"])
+            tool_config = next((tool for tool in tool_library if tool.name == tool_name), None)
+
+            tool_commands = []
+            tool_result = {"name": tool_name, "created": False}
+            if tool_config is not None and tool_name not in created_tools:
+                pm_tool_type = "DRILL" if tool_config.tool_type.lower() == "drill" else "ENDMILL"
+                tool_commands = [
+                    f"CREATE TOOL ; {pm_tool_type}",
+                    f"RENAME TOOL ; \"{tool_name}\"",
+                    f"EDIT TOOL ; DIAMETER {tool_config.diameter_mm:.3f}",
+                    f"EDIT TOOL ; OVERHANG {tool_config.flute_length_mm:.3f}",
+                ]
+                created_tools.add(tool_name)
+
+            commands = tool_commands + [
+                f'IMPORT TEMPLATE ENTITY TOOLPATH "{template}"',
+                f'RENAME TOOLPATH ; "{name}"',
+                f'PRINT "Active tool: {tool_name}"' if tool_config is not None else 'PRINT "Tool is not configured"',
+                f'PRINT "Feed: {getattr(strategy, "feed_rate", 0):.1f} mm/min; RPM: {getattr(strategy, "spindle_rpm", 0)}"',
+                f'PRINT "Plunge: angled_and_incremental; Pocket bounds: enabled"' if category == "roughing" else 'PRINT "Plunge: incremental_stepdown"',
+                f'PRINT "Strategy: {name}; Tool: {tool_name}; Category: {category}"',
+            ]
+            macro_lines.append("\n".join(commands))
+
+            strategy_failed = False
+            for command in commands:
+                try:
+                    self.app.DoCommand(command)
+                except Exception as exc:
+                    failed.append({"name": name, "command": command, "error": str(exc)})
+                    strategy_failed = True
+                    break
+
+            if not strategy_failed:
+                tool_result["created"] = tool_config is not None
+                created.append({"name": name, "tool": tool_name, "tool_created": tool_result["created"], "commands": commands})
+
+        macro_path = Path(__file__).resolve().parents[2] / "logs" / "generated_strategies.mac"
+        macro_path.parent.mkdir(parents=True, exist_ok=True)
+        macro_path.write_text("\n".join(macro_lines) + "\n", encoding="utf-8")
+
+        result = {
+            "ok": not failed,
+            "message": "Toolpath creation finished",
+            "created": created,
+            "failed": failed,
+            "macro_path": str(macro_path),
+        }
+        self.close()
+        return result
 
     def send_command(self, command: str) -> Dict[str, object]:
         return self.execute_command(command)

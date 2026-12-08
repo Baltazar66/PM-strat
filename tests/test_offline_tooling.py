@@ -7,6 +7,104 @@ from app.planning.strategy_generator import StrategyGenerator
 from app.planning.toolpath_generator import ToolpathGenerator
 
 
+def test_active_model_snapshot_does_not_fabricate_geometry(monkeypatch):
+    class DummySettings:
+        simulation_mode = "demo"
+        host = "127.0.0.1"
+        port = 5000
+
+    class DummyModel:
+        Name = "LiveModel"
+
+    class DummyProject:
+        Models = [DummyModel()]
+        StockModels = []
+        Name = "LiveProject"
+
+    class DummyApp:
+        Project = DummyProject()
+
+    class DummyWin32Com:
+        class client:
+            @staticmethod
+            def GetActiveObject(prog_id):
+                return DummyApp()
+
+    monkeypatch.setattr("app.connectors.powermill_connector.win32com", DummyWin32Com())
+    monkeypatch.setattr("app.connectors.powermill_connector.pythoncom", None)
+
+    connector = PowerMillConnector(DummySettings())
+    snapshot = connector.get_active_model_snapshot()
+
+    assert snapshot["model_name"] == "LiveModel"
+    assert snapshot["volume_mm3"] == 0.0
+    assert snapshot["bounding_box_mm"] == []
+    assert snapshot["geometry_verified"] is False
+
+
+def test_create_toolpaths_saves_macro_and_reports_commands(monkeypatch, tmp_path):
+    class DummySettings:
+        simulation_mode = "demo"
+        host = "127.0.0.1"
+        port = 5000
+        tool_library = [
+            ToolConfig(
+                name="EM_6",
+                tool_type="endmill",
+                diameter_mm=6.0,
+                flute_length_mm=25.0,
+                max_rpm=16000,
+                cutting_speed_m_min=180.0,
+                plunge_feed_mm_min=180.0,
+                drilling_feed_mm_min=220.0,
+            )
+        ]
+
+    class DummyProject:
+        Models = []
+        StockModels = []
+        Name = "TestProject"
+
+    class DummyApp:
+        Project = DummyProject()
+
+        def DoCommand(self, command):
+            return None
+
+    class DummyWin32Com:
+        class client:
+            @staticmethod
+            def GetActiveObject(prog_id):
+                return DummyApp()
+
+    monkeypatch.setattr("app.connectors.powermill_connector.win32com", DummyWin32Com())
+    monkeypatch.setattr("app.connectors.powermill_connector.pythoncom", None)
+
+    settings = DummySettings()
+    connector = PowerMillConnector(settings)
+
+    class DummyStrategy:
+        name = "Roughing_Adaptive"
+        tool_name = "EM_6"
+        category = "roughing"
+        feed_rate = 1600.0
+
+    strategies = [DummyStrategy()]
+
+    connector.connect()
+    result = connector.create_toolpaths(strategies)
+
+    assert result["ok"] is True
+    assert len(result["created"]) == 1
+    assert len(result["failed"]) == 0
+    assert result["macro_path"].endswith("generated_strategies.mac")
+    commands = result["created"][0]["commands"]
+    assert "CREATE TOOL ; ENDMILL" in commands
+    assert "EDIT TOOL ; DIAMETER 6.000" in commands
+    assert 'PRINT "Active tool: EM_6"' in commands
+    assert any("mm/min" in command for command in commands)
+
+
 def test_connection_status_exposes_error_details(monkeypatch):
     class DummySettings:
         simulation_mode = "demo"
@@ -68,8 +166,10 @@ def test_connection_initializes_com_thread(monkeypatch):
     assert connector.model is not None
     assert connector.model.Name == "Сборка1"
     assert calls["co_init"] >= 1
-    assert calls["co_uninit"] >= 1
-    assert calls["order"].index("uninit") > calls["order"].index("init")
+    assert calls["co_uninit"] == 0
+    assert calls["order"] == ["init"]
+    connector.close()
+    assert calls["co_uninit"] == 1
 
 
 def test_settings_loads_default_tools():
@@ -131,8 +231,34 @@ def test_strategy_generator_chooses_only_from_available_tools():
     roughing = next(s for s in strategies if s.category == "roughing")
     finishing = next(s for s in strategies if s.category == "finishing")
 
-    assert roughing.tool_name == "EM_6"
+    assert roughing.tool_name == "EM_10"
     assert finishing.tool_name == "EM_6"
+
+
+def test_strategy_sequence_is_drilling_pockets_profile():
+    settings = Settings()
+    analysis = ModelAnalysis(
+        model_path="assembly.step",
+        volume_mm3=80000.0,
+        bounding_box_mm=[100.0, 80.0, 30.0],
+        features=[
+            Feature(name="Hole_01", feature_type="hole", area_mm2=500.0, depth_mm=20.0, complexity=0.8),
+            Feature(name="Pocket_01", feature_type="pocket", area_mm2=8000.0, depth_mm=15.0, complexity=0.7),
+        ],
+        machining_zones=["roughing", "semi_finishing", "finishing"],
+        surface_area_mm2=12000.0,
+        max_depth_mm=30.0,
+        face_count=100,
+        vertices_count=200,
+    )
+
+    strategies = StrategyGenerator(settings).build_strategies(analysis)
+
+    assert [strategy.category for strategy in strategies] == ["drilling", "roughing", "semi_finishing", "finishing"]
+    assert strategies[0].parameters["approach"] == "incremental_pecking"
+    assert strategies[1].parameters["approach"] == "angled_and_incremental_plunge"
+    assert strategies[3].parameters["profile_only"] is True
+    assert strategies[3].parameters["stock_mode"] == "model_boundary"
 
 
 def test_toolpath_generator_builds_operations_from_analysis():

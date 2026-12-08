@@ -45,9 +45,9 @@
       "finishing_feed_mm_min": 800.0
     },
     {
-      "name": "DR_5",
+      "name": "DR_3",
       "tool_type": "drill",
-      "diameter_mm": 5.0,
+      "diameter_mm": 3.0,
       "flute_length_mm": 40.0,
       "max_rpm": 12000,
       "cutting_speed_m_min": 90.0,

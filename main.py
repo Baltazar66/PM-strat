@@ -8,9 +8,11 @@ from app.analysis.model_analyzer import ModelAnalyzer
 from app.config import Settings, ToolConfig
 from app.connectors.powermill_connector import PowerMillConnector
 from app.planning.strategy_generator import StrategyGenerator
+from app.planning.toolpath_generator import ToolpathGenerator
 
 
 settings = Settings()
+generated_strategies = []
 logger = logging.getLogger("powermill_strategy_app")
 logger.setLevel(logging.INFO)
 if not logger.handlers:
@@ -84,9 +86,10 @@ def build_strategy_view(strategies):
 
     for index, strategy in enumerate(strategies, start=1):
         text.append(
-            f"{index}. {strategy.name} [{strategy.category}]\n"
+            f"{index}. {strategy.name} [{strategy.category}] | порядок={strategy.parameters.get('sequence', index)}\n"
             f"   Инструмент: {strategy.tool_name}\n"
             f"   Подача: {strategy.feed_rate} мм/мин | Обороты: {strategy.spindle_rpm}\n"
+            f"   Операция: {strategy.parameters.get('operation', strategy.category)} | Подход: {strategy.parameters.get('approach', 'incremental_plunge')}\n"
             f"   {strategy.description}\n"
         )
     return "\n".join(text)
@@ -96,8 +99,14 @@ def main(page: ft.Page):
     page.title = "PowerMill Strategy Generator"
     page.window.width = 1200
     page.window.height = 860
-    page.padding = 20
-    page.theme_mode = ft.ThemeMode.LIGHT
+    page.padding = 14
+    page.bgcolor = "#171B1E"
+    page.theme_mode = ft.ThemeMode.DARK
+
+    page.theme = ft.Theme(
+        color_scheme_seed="#D67A32",
+        visual_density=ft.VisualDensity.COMPACT,
+    )
 
     model_path_field = ft.TextField(label="Путь к модели", width=500, value=settings.model_path or "")
     project_status = ft.Text(value="Статус PowerMill: проверка...", size=13)
@@ -346,6 +355,34 @@ def main(page: ft.Page):
         picked.on_result = on_result
         page.update()
 
+    def create_strategies_in_powermill(e):
+        if not generated_strategies:
+            strategy_output.value = "Сначала сформируйте стратегии командой анализа модели."
+            page.update()
+            return
+
+        connector = PowerMillConnector(settings)
+        if not connector.get_connection_status().get("connected"):
+            project_status.value = "Статус PowerMill: НЕ подключен. Сначала запустите открытый проект."
+            page.update()
+            return
+
+        result = connector.create_toolpaths(generated_strategies)
+        created_count = len(result.get("created", []))
+        failed_count = len(result.get("failed", []))
+        lines = [
+            "Создание стратегий в PowerMill завершено.",
+            f"Создано: {created_count}; отклонено: {failed_count}.",
+            f"Макрос сохранён: {result.get('macro_path') or 'не сохранён'}",
+        ]
+        for item in result.get("failed", []):
+            lines.append(f"Ошибка {item['name']}: {item['error']}")
+        strategy_output.value = "\n".join(lines)
+        project_status.value = (
+            f"Статус PowerMill: создано toolpath-сущностей: {created_count}; ошибок: {failed_count}"
+        )
+        page.update()
+
     def analyze_and_generate(e):
         update_machine_settings_from_form()
         save_tool_library_to_disk()
@@ -362,7 +399,17 @@ def main(page: ft.Page):
         analysis = analyzer.analyze()
         generator = StrategyGenerator(settings)
         strategies = generator.build_strategies(analysis)
-        strategy_output.value = build_strategy_view(strategies)
+        generated_strategies.clear()
+        generated_strategies.extend(strategies)
+        toolpaths = ToolpathGenerator(settings).generate(analysis, strategies)
+        strategy_output.value = (
+            build_strategy_view(strategies)
+            + f"\nСформировано рабочих траекторий: {len(toolpaths)}\n"
+            + "".join(
+                f"  • {path.category}: {len(path.waypoints)} точек, подача {path.feed_rate:.1f} мм/мин\n"
+                for path in toolpaths
+            )
+        )
 
         model_summary_output.value = (
             f"Модель: {analysis.model_path}\n"
@@ -391,20 +438,62 @@ def main(page: ft.Page):
         return ft.Card(
             content=ft.Container(
                 content=ft.Column(
-                    controls=[ft.Text(title, size=18, weight=ft.FontWeight.BOLD), *list(controls)],
-                    spacing=12,
+                    controls=[
+                        ft.Container(
+                            content=ft.Row(
+                                controls=[
+                                            ft.Container(width=4, height=20, bgcolor="#D67A32", border_radius=2),
+                                    ft.Text(title, size=15, weight=ft.FontWeight.BOLD, color="#F2F4F5"),
+                                ],
+                                spacing=8,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            padding=ft.padding.only(bottom=10),
+                            border=ft.border.only(bottom=ft.BorderSide(1, "#3B454A")),
+                        ),
+                        *list(controls),
+                    ],
+                    spacing=10,
                 ),
-                padding=16,
-                border_radius=12,
-                border=ft.border.all(1, ft.colors.OUTLINE_VARIANT),
-                bgcolor=ft.colors.WHITE,
+                padding=12,
+                border_radius=6,
+                border=ft.border.all(1, "#465159"),
+                bgcolor="#242A2E",
             ),
-            margin=ft.margin.only(bottom=8),
+            elevation=2,
+            margin=ft.margin.only(bottom=6),
+            color="#242A2E",
         )
 
     content = ft.Column(
         controls=[
-            ft.Text("PowerMill Strategy Generator", size=26, weight=ft.FontWeight.BOLD),
+            ft.Container(
+                content=ft.Row(
+                    controls=[
+                        ft.Column(
+                            controls=[
+                                ft.Text("POWER MILL", size=11, weight=ft.FontWeight.BOLD, color="#E58A43"),
+                                ft.Text("STRATEGY WORKSTATION", size=20, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
+                            ],
+                            spacing=1,
+                        ),
+                        ft.Container(expand=True),
+                        ft.Container(
+                            content=ft.Text("LOCAL / OFFLINE", size=11, weight=ft.FontWeight.BOLD, color="#DCE2E5"),
+                            bgcolor="#343C41",
+                            border=ft.border.all(1, "#59646A"),
+                            border_radius=4,
+                            padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                        ),
+                    ],
+                    alignment=ft.MainAxisAlignment.START,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                bgcolor="#20262A",
+                border=ft.border.only(bottom=ft.BorderSide(3, "#D67A32")),
+                border_radius=6,
+                padding=ft.padding.symmetric(horizontal=16, vertical=12),
+            ),
             panel(
                 "Модель и запуск",
                 ft.Row([model_path_field, ft.ElevatedButton("Выбрать модель", on_click=choose_model)], alignment=ft.MainAxisAlignment.START),
@@ -412,6 +501,7 @@ def main(page: ft.Page):
                     ft.ElevatedButton("Проверить PowerMill", on_click=lambda _: connect_to_powermill()),
                     ft.ElevatedButton("Использовать активную модель", on_click=lambda _: (connect_to_powermill(), analyze_and_generate(None))),
                     ft.ElevatedButton("Анализировать и сформировать стратегии", on_click=analyze_and_generate),
+                    ft.ElevatedButton("Создать стратегии в PowerMill", on_click=create_strategies_in_powermill),
                     ft.ElevatedButton("Сохранить базу инструментов", on_click=lambda _: (update_machine_settings_from_form(), save_tool_library_to_disk(), page.update())),
                 ], wrap=True),
                 project_status,
@@ -430,6 +520,10 @@ def main(page: ft.Page):
                         height=300,
                     ),
                     width=1120,
+                    height=300,
+                    bgcolor="#1D2327",
+                    border=ft.border.all(1, "#465159"),
+                    border_radius=4,
                     padding=ft.padding.only(top=4),
                 ),
             ),
@@ -458,7 +552,7 @@ def main(page: ft.Page):
         scroll=ft.ScrollMode.AUTO,
     )
 
-    page.add(ft.Container(content=content, padding=10, expand=True))
+    page.add(ft.Container(content=content, padding=2, expand=True))
 
     connect_to_powermill()
 

@@ -169,6 +169,40 @@ class ModelAnalyzer:
 
         return (245000.0, [120.0, 85.0, 30.0], 42000.0, 15.0, 128, 256, [[0.0, 0.0, 0.0], [120.0, 85.0, 30.0]])
 
+    def _detect_local_features(self, model_path: Optional[str], surface_area_mm2: float, max_depth_mm: float) -> List[Feature]:
+        features: List[Feature] = []
+        if model_path:
+            path = Path(model_path)
+            suffix = path.suffix.lower()
+            if suffix in {".step", ".stp", ".iges", ".igs"} and path.exists():
+                try:
+                    text = path.read_text(encoding="utf-8", errors="ignore").lower()
+                    if any(token in text for token in ("circular_hole", "hole", "cylinder", "boss")):
+                        features.append(Feature("Drilled_Hole_01", "hole", max(surface_area_mm2 * 0.04, 250.0), max(max_depth_mm * 0.8, 5.0), 0.82))
+                except Exception:
+                    pass
+
+            if suffix in {".stl", ".obj", ".off", ".ply", ".3mf"}:
+                try:
+                    import trimesh
+                    mesh = trimesh.load(str(path), force="scene", process=False)
+                    if isinstance(mesh, trimesh.Scene):
+                        mesh = mesh.to_geometry() if hasattr(mesh, "to_geometry") else mesh.dump(concatenate=True)
+                    if mesh is not None:
+                        convex_volume = float(getattr(mesh.convex_hull, "volume", 0.0) or 0.0)
+                        mesh_volume = float(abs(getattr(mesh, "volume", 0.0) or 0.0))
+                        if convex_volume > 0 and mesh_volume > 0 and convex_volume / mesh_volume >= 1.12:
+                            features.append(Feature("Internal_Pocket_01", "pocket", max(surface_area_mm2 * 0.35, 1200.0), max(max_depth_mm * 0.7, 5.0), 0.78))
+                except Exception:
+                    pass
+
+        if not features:
+            features.append(Feature("Internal_Pocket_01", "pocket", max(surface_area_mm2 * 0.45, 1200.0), max(max_depth_mm * 0.7, 5.0), 0.72))
+
+        features.append(Feature("Wall_01", "wall", max(surface_area_mm2 * 0.35, 1500.0), max(max_depth_mm * 0.8, 5.0), 0.66))
+        features.append(Feature("Outer_Profile_01", "profile", max(surface_area_mm2 * 0.20, 900.0), max_depth_mm, 0.58))
+        return features
+
     def analyze(self) -> ModelAnalysis:
         if self.powermill_snapshot:
             snapshot = self.powermill_snapshot
@@ -184,29 +218,7 @@ class ModelAnalyzer:
             volume_mm3, bounding_box_mm, surface_area_mm2, max_depth_mm, face_count, vertices_count, feature_points = self._read_geometry()
             model_path = self.model_path or "demo_model.stl"
 
-        features = [
-            Feature(
-                name="Pocket_01",
-                feature_type="pocket",
-                area_mm2=max(surface_area_mm2 * 0.45, 12000.0),
-                depth_mm=max(max_depth_mm * 0.7, 8.0),
-                complexity=0.72,
-            ),
-            Feature(
-                name="Wall_01",
-                feature_type="wall",
-                area_mm2=max(surface_area_mm2 * 0.35, 18000.0),
-                depth_mm=max(max_depth_mm * 0.8, 10.0),
-                complexity=0.66,
-            ),
-            Feature(
-                name="Boss_01",
-                feature_type="boss",
-                area_mm2=max(surface_area_mm2 * 0.2, 7000.0),
-                depth_mm=max(max_depth_mm * 0.5, 5.0),
-                complexity=0.48,
-            ),
-        ]
+        features = self._detect_local_features(model_path, surface_area_mm2, max_depth_mm)
 
         zones = ["roughing", "semi_finishing", "finishing"]
         if volume_mm3 < 50000:
